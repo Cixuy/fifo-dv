@@ -97,10 +97,31 @@ struct Coverage {
 static const int LEVELS = 4;   // 水位：0=空 1=低 2=高 3=满
 static const int NUM_RANGES = 4;  // din: 零/正小/正大/负
 
-static void initCoverage(Coverage& c) {
+// 水位档：0=空 1=低 2=高 3=满。抽出来给 sampleCoverage 和 levelReachable 共用
+static int levelOf(int count, int depth) {
+    if (count == 0) return 0;
+    if (count == depth) return 3;
+    return (count * 2 < depth) ? 1 : 2;
+}
+
+// 某个档位在当前 depth 下是否真的可能出现。depth=1 时 count 只有 0/1，level[1] 和
+// level[2] 永远算不出来；把它们留在覆盖率分母里，跑再久也只能停在 82%，看着像
+// "覆盖不到"，其实是"测不了"。分母只放可达的 bin，剩下的才叫真缺口。
+static bool levelReachable(int lv, int depth) {
+    for (int c = 0; c <= depth; ++c)
+        if (levelOf(c, depth) == lv) return true;
+    return false;
+}
+
+static void initCoverage(Coverage& c, int depth) {
     const char* simple[] = {"wr_only", "rd_only", "simul_rw", "idle"};
-    for (auto n : simple) c.def(n, 1);
-    for (int i = 0; i < LEVELS; ++i) c.def("level[" + std::to_string(i) + "]", 1);
+    for (auto n : simple) {
+        // simul_rw 需要 0<count<depth 的水位，depth=1 时不存在这种状态
+        if (depth < 2 && !strcmp(n, "simul_rw")) continue;
+        c.def(n, 1);
+    }
+    for (int i = 0; i < LEVELS; ++i)
+        if (levelReachable(i, depth)) c.def("level[" + std::to_string(i) + "]", 1);
     for (int i = 0; i < NUM_RANGES; ++i) c.def("din_range[" + std::to_string(i) + "]", 1);
     c.def("x_full_wr[0]", 1);
     c.def("x_empty_rd[0]", 1);
@@ -123,11 +144,7 @@ static void sampleCoverage(Coverage& c, bool wr, bool rd, int din, int count, in
     else if (rd) c.hit("rd_only");
     else c.hit("idle");
 
-    int lv = 0;
-    if (count == 0) lv = 0;
-    else if (count == depth) lv = 3;
-    else if (count * 2 < depth) lv = 1;
-    else lv = 2;
+    int lv = levelOf(count, depth);
     c.hitBin("level", lv);
     c.hitBin("din_range", dinRange(din));
 
@@ -279,6 +296,7 @@ int main(int argc, char** argv) {
     printf("=== mini DV：同步 FIFO 随机验证 ===\n");
     printf("配置：depth=%d  cycles=%ld  seed=%u%s\n", depth, cycles, seed,
            injectBug ? "  [已注入 bug：满写不忽略]" : "");
+    if (depth < 3) printf("提示：depth=%d 时水位只有 %d 档，不可达的覆盖点已从分母剔除\n", depth, depth + 1);
 
     Fifo dut(depth);
     dut.bug = injectBug;
@@ -286,7 +304,7 @@ int main(int argc, char** argv) {
     Gen gen(seed);
     Result res;
     Coverage cov;
-    initCoverage(cov);
+    initCoverage(cov, depth);
 
     bool prevWr = false, prevRd = false;
     std::vector<int> sWr, sRd, sFull, sEmpty, sCnt, sDout, sMis;
@@ -314,6 +332,11 @@ int main(int argc, char** argv) {
     std::vector<std::pair<std::string, bool>> covSnap;   // 随机阶段快照，和 94.1% 对得上
     for (auto& kv : cov.bins) covSnap.push_back({kv.first, kv.second.first > 0});
     const size_t missRandom = cov.missed().size();
+    // 随机阶段真正缺了哪些 bin。以前这里写死成 "x_empty_rd"，换 depth 或换 seed 后
+    // 缺口变成 level[2] 之类，JSON 里还是报 x_empty_rd，拿它做趋势图就是假的。
+    std::string missList;
+    for (auto& kv : covSnap)
+        if (!kv.second) { if (!missList.empty()) missList += ","; missList += kv.first; }
 
     // ---------- 定向用例：补随机没打到的地方 ----------
     auto missed = cov.missed();
@@ -354,7 +377,7 @@ int main(int argc, char** argv) {
                     depth, cycles, seed, injectBug ? "true" : "false");
             fprintf(f, "\"summary\":{\"mismatch\":%ld,\"ovf\":%ld,\"udf\":%ld,\"covRandom\":%.1f,\"covFinal\":%.1f,\"missing\":\"%s\"},\n",
                     res.mismatches, res.ovf, res.udf, covRandom, cov.percent(),
-                    missRandom ? "x_empty_rd" : "");
+                    missList.c_str());
             fprintf(f, "\"window\":%zu,\n", sWr.size());
             auto dumpArr = [&](const char* k, std::vector<int>& v, bool last) {
                 fprintf(f, "\"%s\":[", k);
