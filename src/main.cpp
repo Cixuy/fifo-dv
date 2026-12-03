@@ -265,6 +265,7 @@ static bool parseInt(const char* name, const char* s, long long lo, long long hi
 int main(int argc, char** argv) {
     uint32_t seed = 20261116;
     bool injectBug = false;
+    bool strict = false;
     std::string jsonPath;
     std::string covJsonPath;
     int window = 240;
@@ -276,6 +277,7 @@ int main(int argc, char** argv) {
         long long v = 0;
         bool ok = true;
         if (!strcmp(a, "--inject-bug")) { injectBug = true; continue; }
+        if (!strcmp(a, "--strict")) { strict = true; continue; }
         if (!hasVal) { fprintf(stderr, "error: %s 缺少参数（或参数名写错）\n", a); ok = false; }
         else if (!strcmp(a, "--json")) jsonPath = argv[++i];
         else if (!strcmp(a, "--cov-json")) covJsonPath = argv[++i];
@@ -287,7 +289,8 @@ int main(int argc, char** argv) {
         if (!ok) {
             fprintf(stderr,
                     "usage: fifo_dv [--depth 1..4096] [--cycles 1..10000000] [--seed 0..2^32-1]\n"
-                    "               [--window 1..100000] [--inject-bug] [--json FILE] [--cov-json FILE]\n");
+                    "               [--window 1..100000] [--inject-bug] [--strict]\n"
+                    "               [--json FILE] [--cov-json FILE]\n");
             return 2;
         }
     }
@@ -344,19 +347,22 @@ int main(int argc, char** argv) {
     for (auto& m : missed) printf("  - %s\n", m.c_str());
 
     // 定向 1：把水位推到满，再在满的时候连续写两拍（x_full_wr + b2b_write）
+    // 每个定向用例单独记 mismatch：总量里只知道「有人失配」，分不出是随机还是定向、
+    // --inject-bug 打穿了哪个靶点。原来这里 r3 没有指针就整段丢掉。
+    long dm = 0;
     {
         Fifo d2(depth); RefModel r2(depth); Result r3;
         for (int i = 0; i < depth; ++i) stepOne(d2, r2, true, false, 100 + i, r3, nullptr, false, false);
         stepOne(d2, r2, true, false, 200, r3, &cov, false, false);
         stepOne(d2, r2, true, false, 201, r3, &cov, true, false);
-        res.mismatches += r3.mismatches;
+        res.mismatches += r3.mismatches; dm += r3.mismatches;
     }
     // 定向 2：空的时候连续读两拍（x_empty_rd + b2b_read）
     {
         Fifo d2(depth); RefModel r2(depth); Result r3;
         stepOne(d2, r2, false, true, 0, r3, &cov, false, false);
         stepOne(d2, r2, false, true, 0, r3, &cov, false, true);
-        res.mismatches += r3.mismatches;
+        res.mismatches += r3.mismatches; dm += r3.mismatches;
     }
     // 定向 3：写满后读走一个再写（回绕 + 边界 din）
     {
@@ -365,19 +371,27 @@ int main(int argc, char** argv) {
         stepOne(d2, r2, false, true, 0, r3, &cov, false, false);          // wrap_around
         stepOne(d2, r2, true, false, 0, r3, &cov, false, false);          // din_range=0
         stepOne(d2, r2, true, false, 255, r3, &cov, true, false);         // din_range=3
-        res.mismatches += r3.mismatches;
+        res.mismatches += r3.mismatches; dm += r3.mismatches;
     }
 
     printCoverage("补定向后", cov);
+    // 分阶段结论：随机段与定向段各自是否干净，一眼看出 bug 是随机激励抓的还是定向靶点抓的
+    const long dirM = dm, rndM = res.mismatches - dm;
+    printf("\n分阶段：随机 %s（%ld 处）/ 定向 %s（%ld 处）\n",
+           rndM ? "失配" : "干净", rndM, dirM ? "失配" : "干净", dirM);
+    // --strict：覆盖率有缺口就退 1。原先只看 mismatch，覆盖率掉到 90% 也照样绿。
+    if (strict && cov.missed().size() > 0) {
+        fprintf(stderr, "error: --strict 下覆盖率仍有 %zu 项未命中，判定失败\n", cov.missed().size());
+    }
 
     if (!jsonPath.empty()) {
         FILE* f = fopen(jsonPath.c_str(), "w");
         if (f) {
             fprintf(f, "{\n\"config\":{\"depth\":%d,\"cycles\":%ld,\"seed\":%u,\"bug\":%s},\n",
                     depth, cycles, seed, injectBug ? "true" : "false");
-            fprintf(f, "\"summary\":{\"mismatch\":%ld,\"ovf\":%ld,\"udf\":%ld,\"covRandom\":%.1f,\"covFinal\":%.1f,\"missing\":\"%s\"},\n",
+            fprintf(f, "\"summary\":{\"mismatch\":%ld,\"ovf\":%ld,\"udf\":%ld,\"covRandom\":%.1f,\"covFinal\":%.1f,\"missing\":\"%s\",\"mismatchRandom\":%ld,\"mismatchDirected\":%ld},\n",
                     res.mismatches, res.ovf, res.udf, covRandom, cov.percent(),
-                    missList.c_str());
+                    missList.c_str(), rndM, dirM);
             fprintf(f, "\"window\":%zu,\n", sWr.size());
             auto dumpArr = [&](const char* k, std::vector<int>& v, bool last) {
                 fprintf(f, "\"%s\":[", k);
@@ -432,5 +446,6 @@ int main(int argc, char** argv) {
     printf("随机 %ld 拍覆盖 %.1f%%（缺 %zu 项）；补 3 个定向用例后 %.1f%%\n",
            cycles, covRandom, missRandom, cov.percent());
     printf("scoreboard 全程 mismatch：%ld\n", res.mismatches);
-    return res.mismatches ? 1 : 0;
+    if (res.mismatches) return 1;
+    return (strict && cov.missed().size() > 0) ? 1 : 0;
 }

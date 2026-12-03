@@ -56,8 +56,14 @@ g++ -std=c++17 -O2 -static -Isrc src/main.cpp -o fifo-dv
 ./fifo-dv                                   # 20000 拍随机 + 定向
 ./fifo-dv --seed 42 --cycles 5000 --depth 16
 ./fifo-dv --inject-bug                      # 注入 bug，看平台能不能抓到
+./fifo-dv --strict                          # 覆盖率有缺口就退 1（CI 门禁用）
 ./fifo-dv --cov-json cov.json               # 只导出覆盖率（体积小，适合多 seed 批量跑）
 ```
+
+跑完会打一行**分阶段结论**：`分阶段：随机 干净（0 处）/ 定向 失配（2 处）`。mismatch 总数只告诉你
+「有人失配」，分不出是随机激励抓到 DUT 的错、还是定向靶点补上了随机打不到的边界；`--json` 的
+`summary` 里也有对应字段 `mismatchRandom` / `mismatchDirected`。`--strict` 则把「定向补完仍有 bin 没命中」
+从静默通过改成退 1，避免覆盖率掉到 90% 还是一片绿。
 
 数值参数有范围校验，写错直接退 2 并打印用法，不会带着 0 深度继续跑：
 `--depth 1..4096`、`--cycles 1..10000000`、`--seed 0..2^32-1`、`--window 1..100000`。
